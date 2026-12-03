@@ -1,0 +1,86 @@
+name: Crawlee macOS memory check
+
+on:
+  push:
+    branches: [ci/crawlee-1234-macos]
+
+permissions:
+  contents: read
+
+jobs:
+  memory:
+    name: macOS memory tests (Python 3.13)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the tested commit
+        run: |
+          git init .
+          git fetch --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+
+      - name: Install dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/crawlee-bootstrap"
+          "$RUNNER_TEMP/crawlee-bootstrap/bin/python" -m pip install "uv==0.11.13"
+          "$RUNNER_TEMP/crawlee-bootstrap/bin/uv" sync --locked --all-extras --python 3.13
+
+      - name: Run native and related unit tests
+        run: |
+          .venv/bin/python -m pytest -q tests/unit/_utils/test_system.py tests/unit/_autoscaling tests/unit/events
+
+      - name: Measure a clean mapping shared by two processes
+        run: |
+          .venv/bin/python - <<'PY'
+          import mmap
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          import psutil
+          from crawlee._utils._macos_memory import _get_memory_footprint
+          from crawlee._utils.system import get_memory_info
+
+          mib = 1024 ** 2
+          size = 48 * mib
+          worker = """
+          import mmap
+          import os
+          import sys
+
+          print(os.getpid(), flush=True)
+          sys.stdin.readline()
+          with open(sys.argv[1], 'rb') as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as shared:
+              print(sum(shared[i] for i in range(0, len(shared), mmap.PAGESIZE)), flush=True)
+              sys.stdin.readline()
+          """
+
+          with TemporaryDirectory() as temporary_directory:
+              path = Path(temporary_directory) / 'shared.bin'
+              path.write_bytes(b'\x01' * size)
+              with path.open('rb') as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as shared:
+                  assert sum(shared[i] for i in range(0, size, mmap.PAGESIZE)) == size // mmap.PAGESIZE
+                  with subprocess.Popen(
+                      [sys.executable, '-c', worker, str(path)],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                  ) as child:
+                      process = psutil.Process(int(child.stdout.readline()))
+                      rss_before = process.memory_info().rss
+                      assert _get_memory_footprint(process.pid) > 0
+                      assert _get_memory_footprint(os.getpid()) > 0
+                      estimate_before = get_memory_info().current_size.bytes
+                      child.stdin.write('read\n')
+                      child.stdin.flush()
+                      assert int(child.stdout.readline()) == size // mmap.PAGESIZE
+                      rss_change = process.memory_info().rss - rss_before
+                      estimate_change = get_memory_info().current_size.bytes - estimate_before
+                      child.stdin.close()
+                      assert child.wait(timeout=10) == 0
+
+          print(f'48 MiB clean shared mapping: child RSS rose {rss_change / mib:.1f} MiB; '
+                f'Crawlee tree estimate changed by {estimate_change / mib:.1f} MiB.')
+          assert rss_change >= size // 2, 'The child did not bring enough of the shared mapping into RSS'
+          assert estimate_change < rss_change // 2, 'The shared mapping was charged to the process tree'
+          PY
