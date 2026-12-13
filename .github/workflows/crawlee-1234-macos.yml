@@ -49,9 +49,9 @@ jobs:
               return footprint
 
           def report(pid, phase):
-              usage = c.create_string_buffer(80)
+              usage = c.create_string_buffer(96)
               assert lib.proc_pid_rusage(pid, 0, c.byref(usage)) == 0
-              resident, footprint = struct.unpack_from('=QQ', usage, 48)
+              resident, footprint = struct.unpack_from('=QQ', usage, 64)
               print(phase, pid, 'resident', resident/mi, 'footprint', footprint/mi, flush=True)
               cap = lib.proc_pidinfo(pid, 1, 0, None, 0)
               fds = c.create_string_buffer(cap)
