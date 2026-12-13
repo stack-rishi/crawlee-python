@@ -118,6 +118,7 @@ elif sys.platform == 'win32':
         )
         return rss
 elif sys.platform == 'darwin':
+    from crawlee._utils._macos_memory import get_shared_memory_overcount
     from crawlee._utils._macos_memory import get_used_memory as _get_used_memory
 else:
 
@@ -312,8 +313,13 @@ def get_memory_info() -> MemoryInfo:
             level=WARNING,
         )
 
-    for child in children:
-        current_size_bytes += _get_child_used_memory(child)
+    if sys.platform == 'darwin' and children:
+        sizes = {current_process.pid: current_size_bytes}
+        sizes.update((child.pid, _get_child_used_memory(child)) for child in children)
+        current_size_bytes = sum(sizes.values()) - get_shared_memory_overcount(sizes)
+    else:
+        for child in children:
+            current_size_bytes += _get_child_used_memory(child)
 
     budget = proclimits.get_memory_budget()
 

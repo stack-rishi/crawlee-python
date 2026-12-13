@@ -342,6 +342,88 @@ def test_macos_memory_falls_back_to_rss_if_libproc_cannot_load(
     assert sum('falling back to RSS' in message for message in caplog.messages) == 1
 
 
+@pytest.mark.parametrize(
+    ('parent_pages', 'child_pages', 'child_object', 'child_offset', 'expected_pages'),
+    [
+        pytest.param(4, 4, 1, 0, 4, id='fully-shared'),
+        pytest.param(4, 0, 1, 0, 0, id='idle-child'),
+        pytest.param(2, 2, 1, 0, 0, id='possibly-disjoint-pages'),
+        pytest.param(3, 3, 1, 0, 2, id='partial-overlap'),
+        pytest.param(4, 4, 2, 0, 0, id='different-objects'),
+        pytest.param(4, 4, 1, 4, 0, id='different-offsets'),
+        pytest.param(4, None, 1, 0, 0, id='inaccessible-child'),
+    ],
+)
+def test_macos_shared_memory_counts_only_known_overlap(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    parent_pages: int,
+    child_pages: int | None,
+    child_object: int,
+    child_offset: int,
+    expected_pages: int,
+) -> None:
+    """Only charges exceeding the size of the same four-page mapping are known to overlap."""
+    sysctl = Mock(return_value=0)
+    monkeypatch.setattr(_macos_memory, '_get_sysctl', Mock(return_value=sysctl))
+    addresses = {11: {0x10000}, 22: {0x20000}}
+    monkeypatch.setattr(_macos_memory, '_shared_memory_addresses', addresses.__getitem__)
+
+    def read_region(pid: int, address: int) -> _macos_memory._RegionInfo | None:
+        sysctl.assert_called_once()
+        assert address in addresses[pid]
+        pages = parent_pages if pid == 11 else child_pages
+        if pages is None:
+            return None
+        return _macos_memory._RegionInfo(
+            pri_address=address,
+            pri_obj_id=1 if pid == 11 else child_object,
+            pri_offset=0 if pid == 11 else child_offset * mmap.PAGESIZE,
+            pri_size=4 * mmap.PAGESIZE,
+            pri_pages_resident=pages,
+            pri_share_mode=_macos_memory._SM_TRUESHARED,
+        )
+
+    monkeypatch.setattr(_macos_memory, '_read_region', read_region)
+    sizes = {11: 10 * mmap.PAGESIZE, 22: 12 * mmap.PAGESIZE}
+    assert _macos_memory.get_shared_memory_overcount(sizes) == expected_pages * mmap.PAGESIZE
+
+    enable, restore = sysctl.call_args_list
+    assert ctypes.cast(enable.args[3], ctypes.POINTER(ctypes.c_int)).contents.value == 1
+    assert ctypes.cast(restore.args[3], ctypes.POINTER(ctypes.c_int)).contents.value == 0
+
+
+def test_macos_shared_memory_skips_unavailable_footprint_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without per-process page counts, even an idle mapper could appear to use the whole region."""
+    monkeypatch.setattr(_macos_memory, '_shared_memory_addresses', Mock(return_value={0x10000}))
+    monkeypatch.setattr(_macos_memory, '_get_sysctl', Mock(return_value=Mock(return_value=-1)))
+    read_region = Mock()
+    monkeypatch.setattr(_macos_memory, '_read_region', read_region)
+
+    assert _macos_memory.get_shared_memory_overcount({11: 10 * mmap.PAGESIZE, 22: 12 * mmap.PAGESIZE}) == 0
+    read_region.assert_not_called()
+
+
+def test_macos_restores_existing_footprint_mode_if_region_read_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An interrupted sample preserves an already enabled footprint mode."""
+
+    def sysctl(
+        _name: bytes, previous: ctypes.c_void_p | None, _length: object, new: ctypes.c_void_p, _size: int
+    ) -> int:
+        if previous is not None:
+            ctypes.cast(previous, ctypes.POINTER(ctypes.c_int)).contents.value = 1
+        assert ctypes.cast(new, ctypes.POINTER(ctypes.c_int)).contents.value == 1
+        return 0
+
+    set_mode = Mock(side_effect=sysctl)
+    monkeypatch.setattr(_macos_memory, '_get_sysctl', Mock(return_value=set_mode))
+    monkeypatch.setattr(_macos_memory, '_shared_memory_addresses', Mock(return_value={0x10000}))
+    monkeypatch.setattr(_macos_memory, '_read_region', Mock(side_effect=RuntimeError))
+    with pytest.raises(RuntimeError):
+        _macos_memory.get_shared_memory_overcount({11: 10 * mmap.PAGESIZE, 22: 12 * mmap.PAGESIZE})
+    assert set_mode.call_count == 2
+
+
 @pytest.mark.skipif(sys.platform != 'darwin', reason='macOS process accounting API')
 def test_macos_reads_the_current_process_footprint() -> None:
     """The native call returns the memory footprint of a live process."""

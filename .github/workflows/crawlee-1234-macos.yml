@@ -9,114 +9,142 @@ permissions:
 
 jobs:
   memory:
-    name: Diagnose POSIX shared mappings on macOS Intel
+    name: macOS Intel memory tests (Python 3.13)
     runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
-      - name: Compare charged and resident pages on the Mac runner
+      - name: Check out the tested commit
         run: |
-          cat > "$RUNNER_TEMP/mapping.py" <<'PY'
-          import ctypes as c
+          git init .
+          git fetch --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+
+      - name: Install dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/crawlee-bootstrap"
+          "$RUNNER_TEMP/crawlee-bootstrap/bin/python" -m pip install "uv==0.11.13"
+          "$RUNNER_TEMP/crawlee-bootstrap/bin/uv" sync --locked --all-extras --python 3.13
+
+      - name: Run native and related unit tests
+        run: |
+          .venv/bin/python -m pytest -q tests/unit/_utils/test_system.py tests/unit/_autoscaling tests/unit/events
+
+      - name: Measure a clean mapping shared by two processes
+        run: |
+          .venv/bin/python - <<'PY'
           import mmap
           import os
-          import struct
+          import subprocess
           import sys
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          import psutil
+          from crawlee._utils._macos_memory import _get_memory_footprint
+          from crawlee._utils.system import get_memory_info
+
+          mib = 1024 ** 2
+          size = 48 * mib
+          worker = """
+          import mmap
+          import os
+          import sys
+
+          print(os.getpid(), flush=True)
+          sys.stdin.readline()
+          with open(sys.argv[1], 'rb') as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as shared:
+              print(sum(shared[i] for i in range(0, len(shared), mmap.PAGESIZE)), flush=True)
+              sys.stdin.readline()
+          """
+
+          with TemporaryDirectory() as temporary_directory:
+              path = Path(temporary_directory) / 'shared.bin'
+              path.write_bytes(b'\x01' * size)
+              with path.open('rb') as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as shared:
+                  assert sum(shared[i] for i in range(0, size, mmap.PAGESIZE)) == size // mmap.PAGESIZE
+                  with subprocess.Popen(
+                      [sys.executable, '-c', worker, str(path)],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                  ) as child:
+                      process = psutil.Process(int(child.stdout.readline()))
+                      rss_before = process.memory_info().rss
+                      assert _get_memory_footprint(process.pid) > 0
+                      assert _get_memory_footprint(os.getpid()) > 0
+                      estimate_before = get_memory_info().current_size.bytes
+                      child.stdin.write('read\n')
+                      child.stdin.flush()
+                      assert int(child.stdout.readline()) == size // mmap.PAGESIZE
+                      rss_change = process.memory_info().rss - rss_before
+                      estimate_change = get_memory_info().current_size.bytes - estimate_before
+                      child.stdin.close()
+                      assert child.wait(timeout=10) == 0
+
+          print(f'48 MiB clean shared mapping: child RSS rose {rss_change / mib:.1f} MiB; '
+                f'Crawlee tree estimate changed by {estimate_change / mib:.1f} MiB.')
+          assert rss_change >= size // 2, 'The child did not bring enough of the shared mapping into RSS'
+          assert estimate_change < rss_change // 2, 'The shared mapping was charged to the process tree'
+          PY
+
+      - name: Check a POSIX mapping with an idle, partial and full reader
+        if: ${{ !cancelled() }}
+        run: |
+          cat > "$RUNNER_TEMP/verify_posix.py" <<'PY'
           from multiprocessing import get_context, shared_memory
-          from time import monotonic
+          import os
+          from crawlee._utils.system import get_memory_info
+          from crawlee._utils._macos_memory import _get_memory_footprint
+          import mmap
 
-          lib = c.CDLL('/usr/lib/libproc.dylib', use_errno=True)
-          lib.proc_pidinfo.argtypes = [c.c_int, c.c_int, c.c_uint64, c.c_void_p, c.c_int]
-          lib.proc_pidfdinfo.argtypes = [c.c_int, c.c_int, c.c_int, c.c_void_p, c.c_int]
-          mi = 1024**2
-
-          def inspect_pid(pid, phase):
-              libc = c.CDLL(None, use_errno=True)
-              key = b'vm.self_region_footprint'
-              prev = c.c_int()
-              n = c.c_size_t(c.sizeof(prev))
-              val = c.c_int(1)
-              f = libc.sysctlbyname
-              f.argtypes = [c.c_char_p,c.c_void_p,c.POINTER(c.c_size_t),c.c_void_p,c.c_size_t]
-              footprint = report(pid, phase)
-              result = f(key, c.byref(prev), c.byref(n), c.byref(val), c.sizeof(val))
-              if result == 0:
-                  try:
-                      report(pid, phase+' with per-process footprint')
-                  finally:
-                      assert f(key, None, None, c.byref(prev), c.sizeof(prev)) == 0
-              else:
-                  print('footprint accounting unavailable', c.get_errno())
-              return footprint
-
-          def report(pid, phase):
-              usage = c.create_string_buffer(96)
-              assert lib.proc_pid_rusage(pid, 0, c.byref(usage)) == 0
-              resident, footprint = struct.unpack_from('=QQ', usage, 64)
-              print(phase, pid, 'resident', resident/mi, 'footprint', footprint/mi, flush=True)
-              cap = lib.proc_pidinfo(pid, 1, 0, None, 0)
-              fds = c.create_string_buffer(cap)
-              n = lib.proc_pidinfo(pid, 1, 0, fds, cap)
-              print('fd bytes', cap, n)
-              seen = set()
-              for fd, kind in struct.iter_unpack('=iI',fds.raw[:n]):
-                  if kind != 3:
-                      continue
-                  info = c.create_string_buffer(1192)
-                  nb = lib.proc_pidfdinfo(pid, fd, 5, info, len(info))
-                  address, = struct.unpack_from('=Q',info,160)
-                  if address in seen:
-                      continue
-                  seen.add(address)
-                  print('shm info bytes', nb,'mapped',bool(address))
-                  region = c.create_string_buffer(96)
-                  started = monotonic()
-                  out = lib.proc_pidinfo(pid, 7, address, region, len(region))
-                  fields = struct.unpack_from('=4IQ14IQQ',region)
-                  print('region',out, 'us', round((monotonic()-started)*1000000), 'flags',fields[3], 'offset',fields[4], 'resident,shared_now_private,swapped,dirty,refs,depth,mode,private,shared,id', fields[8:18], 'match', fields[-2]==address, 'size',fields[-1], flush=True)
-              return footprint
+          MiB = 1024**2
+          size = 100 * MiB
 
           def worker(pipe, name):
-              buf = shared_memory.SharedMemory(name=name)
-              pipe.send('idle')
-              for length in (len(buf.buf)//2, len(buf.buf)):
+              with_memory = shared_memory.SharedMemory(name=name)
+              try:
+                  pipe.send('ready')
+                  for length in (size//2, size):
+                      pipe.recv()
+                      pipe.send(sum(with_memory.buf[:length:mmap.PAGESIZE]))
                   pipe.recv()
-                  pipe.send(sum(buf.buf[:length:mmap.PAGESIZE]))
-              pipe.recv()
-              buf.close()
+              finally:
+                  with_memory.close()
 
           if __name__ == '__main__':
-              print(sys.version)
               ctx = get_context('spawn')
-              size = 100*mi
-              pre = inspect_pid(os.getpid(), 'before allocation')
+              chunk = bytes([37])*MiB
+              baseline = _get_memory_footprint(os.getpid())
               mem = shared_memory.SharedMemory(create=True, size=size)
               try:
-                  chunk = bytes([37])*mi
-                  for start in range(0,size,mi):
-                      mem.buf[start:start+mi]=chunk
-                  print('allocation increase', (inspect_pid(os.getpid(),'creator')-pre)/mi)
+                  for start in range(0, size, MiB):
+                      mem.buf[start:start+MiB] = chunk
+                  creator = _get_memory_footprint(os.getpid()) - baseline
+                  print(f'Creator footprint increase: {creator/MiB:.2f} MiB', flush=True)
+                  assert abs(creator - size) < 10 * MiB
                   parent, child = ctx.Pipe()
                   p = ctx.Process(target=worker, args=(child,mem.name))
                   p.start()
                   try:
-                      assert parent.poll(30)
-                      print(parent.recv())
-                      inspect_pid(os.getpid(),'creator second')
-                      base = inspect_pid(p.pid,'idle')
-                      for stage in ('half','all'):
-                          parent.send('touch')
-                          assert parent.poll(30)
-                          print('read',parent.recv())
-                          print('increase',stage,(inspect_pid(p.pid,stage)-base)/mi)
+                      assert parent.poll(60) and parent.recv() == 'ready'
+                      get_memory_info()
+                      initial = get_memory_info().current_size.bytes
+                      raw_initial = _get_memory_footprint(p.pid)
+                      for length in (size//2, size):
+                          parent.send('read')
+                          assert parent.poll(60) and parent.recv() == 37 * length // mmap.PAGESIZE
+                          increase = get_memory_info().current_size.bytes - initial
+                          raw_increase = _get_memory_footprint(p.pid) - raw_initial
+                          print(f'Child read {length/MiB:.0f} MiB, footprint increased by {raw_increase/MiB:.2f} MiB, tree estimate changed by {increase/MiB:.2f} MiB', flush=True)
+                          assert abs(raw_increase - length) < 10 * MiB
+                          assert abs(increase) < 10 * MiB
                       parent.send('exit')
                   finally:
                       p.join(5)
                       if p.is_alive():
                           p.terminate()
                           p.join()
+                      assert p.exitcode == 0
               finally:
                   mem.close()
                   mem.unlink()
-
           PY
-          python3 "$RUNNER_TEMP/mapping.py"
+          .venv/bin/python "$RUNNER_TEMP/verify_posix.py"
