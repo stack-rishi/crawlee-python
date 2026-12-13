@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import ctypes
 from functools import cache
+from logging import WARNING, getLogger
 from typing import TYPE_CHECKING
+
+from crawlee._utils.log import LoggerOnce
 
 if TYPE_CHECKING:
     from psutil import Process
+
+logger = getLogger(__name__)
+logger_once = LoggerOnce(logger)
 
 _RUSAGE_INFO_V0 = 0
 
@@ -47,9 +53,23 @@ def _get_memory_footprint(pid: int) -> int:
 
 
 def get_used_memory(process: Process) -> int:
-    """Use the macOS footprint, which excludes clean mappings such as shared libraries."""
+    """Use the macOS footprint, which excludes clean mappings such as shared libraries.
+
+    Raises:
+        psutil.Error: If the process refuses inspection or is gone.
+    """
     try:
         footprint = _get_memory_footprint(process.pid)
     except OSError:
         footprint = 0
-    return footprint or int(process.memory_info().rss)
+    if footprint:
+        return footprint
+
+    rss = int(process.memory_info().rss)
+    logger_once.log(
+        'Unable to read the macOS memory footprint of a process, falling back to RSS for it - shared memory may be '
+        'counted repeatedly.',
+        key='footprint_unavailable',
+        level=WARNING,
+    )
+    return rss

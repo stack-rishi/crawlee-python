@@ -25,7 +25,9 @@ if sys.platform == 'win32':
 if TYPE_CHECKING:
     from collections.abc import Callable
     from ctypes import Array
-    from multiprocessing.context import ForkContext, ForkServerContext, SpawnContext
+
+    if sys.platform != 'win32':
+        from multiprocessing.context import ForkContext, ForkServerContext, SpawnContext
 
 HOST_TOTAL_BYTES = 8 * 1024**3
 HOST_AVAILABLE_BYTES = 3 * 1024**3
@@ -78,6 +80,7 @@ def fill_buffer(buffer: memoryview, size: int) -> None:
 def _isolated_module_state(monkeypatch: pytest.MonkeyPatch) -> None:
     """Reset the process-wide state of the module, so that dedup keys and the latches do not leak between tests."""
     monkeypatch.setattr(system, 'logger_once', LoggerOnce(system.logger))
+    monkeypatch.setattr(_macos_memory, 'logger_once', LoggerOnce(_macos_memory.logger))
     monkeypatch.setattr(system._PssAvailability, 'is_available', True)
     monkeypatch.setattr(system._ResourceLimits, 'is_pending', True)
 
@@ -208,8 +211,10 @@ def test_windows_working_set_counts_only_a_share_of_each_shared_page(
     monkeypatch: pytest.MonkeyPatch, *, working_set_grows: bool
 ) -> None:
     """Private pages count in full and shared pages count according to their share count."""
-    working_set = [4, 0, 0x100 | (2 << 5), 0x100 | (4 << 5), 0x100]
-    rss_pages = 1 if working_set_grows else 4
+    # Two pages have the same sharing flags but different virtual addresses and protection bits.
+    working_set = [5, 0, 0x100 | (2 << 5), 0x100 | (4 << 5), 0x100, 0x1104 | (2 << 5)]
+    monkeypatch.setattr(_windows_memory, '_PAGES_PER_BATCH', 2)
+    rss_pages = 1 if working_set_grows else 5
 
     def read_working_set(_handle: int, entries: Array[ctypes.c_size_t], _size: int) -> int:
         if len(entries) < len(working_set):
@@ -221,43 +226,82 @@ def test_windows_working_set_counts_only_a_share_of_each_shared_page(
     monkeypatch.setattr(_windows_memory, '_open_process', Mock(return_value=42))
     query_working_set = Mock(side_effect=read_working_set)
     monkeypatch.setattr(_windows_memory, '_query_working_set', query_working_set)
-    monkeypatch.setattr(ctypes, 'get_last_error', Mock(return_value=24))
+    monkeypatch.setattr(ctypes, 'get_last_error', Mock(return_value=_windows_memory._ERROR_BAD_LENGTH))
     close_handle = Mock()
     monkeypatch.setattr(_windows_memory, '_close_handle', close_handle)
     process = Mock(spec=psutil.Process)
     process.pid = 1234
     process.memory_info.return_value.rss = rss_pages * mmap.PAGESIZE
 
-    assert system._get_used_memory(process) == 11 * mmap.PAGESIZE // 4
+    assert system._get_used_memory(process) == 13 * mmap.PAGESIZE // 4
     assert query_working_set.call_count == (2 if working_set_grows else 1)
     close_handle.assert_called_once_with(42)
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows working set API')
 @pytest.mark.parametrize(
-    'working_set_result',
+    ('handle', 'buffer_too_small', 'expected_queries'),
     [
-        pytest.param(Mock(side_effect=PermissionError), id='access denied'),
-        pytest.param(Mock(return_value=0), id='empty working set'),
+        pytest.param(0, False, 0, id='open-process-failed'),
+        pytest.param(42, False, 1, id='query-failed'),
+        pytest.param(42, True, 3, id='retry-limit'),
     ],
 )
-def test_windows_memory_falls_back_to_rss(monkeypatch: pytest.MonkeyPatch, working_set_result: Mock) -> None:
+def test_windows_working_set_errors_fall_back_to_rss(
+    monkeypatch: pytest.MonkeyPatch, handle: int, expected_queries: int, *, buffer_too_small: bool
+) -> None:
+    """A failed working set read falls back to RSS and closes the process handle if it was opened."""
+    access_denied = 5
+    error = _windows_memory._ERROR_BAD_LENGTH if buffer_too_small else access_denied
+    monkeypatch.setattr(ctypes, 'get_last_error', Mock(return_value=error))
+    monkeypatch.setattr(_windows_memory, '_open_process', Mock(return_value=handle))
+    query_working_set = Mock(return_value=0)
+    monkeypatch.setattr(_windows_memory, '_query_working_set', query_working_set)
+    close_handle = Mock()
+    monkeypatch.setattr(_windows_memory, '_close_handle', close_handle)
+    process = Mock(spec=psutil.Process)
+    process.pid = 1234
+    process.memory_info.return_value.rss = 2048
+
+    assert system._get_used_memory(process) == 2048
+    assert query_working_set.call_count == expected_queries
+    if handle:
+        close_handle.assert_called_once_with(handle)
+    else:
+        close_handle.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows working set API')
+@pytest.mark.parametrize(
+    'working_set_result',
+    [
+        pytest.param(Mock(side_effect=PermissionError), id='access-denied'),
+        pytest.param(Mock(return_value=0), id='empty-working-set'),
+    ],
+)
+def test_windows_memory_falls_back_to_rss(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, working_set_result: Mock
+) -> None:
     """An unreadable or empty working set falls back to the process's RSS."""
     monkeypatch.setattr(system, 'get_proportional_memory', working_set_result)
     process = Mock(spec=psutil.Process)
     process.pid = 1234
     process.memory_info.return_value.rss = 2048
 
-    assert system._get_used_memory(process) == 2048
+    with caplog.at_level(logging.WARNING, logger=system.logger.name):
+        for _ in range(2):
+            assert system._get_used_memory(process) == 2048
+
+    assert sum('falling back to RSS' in message for message in caplog.messages) == 1
 
 
 @pytest.mark.parametrize(
     ('result', 'footprint', 'exit_time', 'expected_size'),
     [
-        pytest.param(0, 2048, 0, 2048, id='footprint available'),
-        pytest.param(0, 0, 0, 4096, id='empty footprint'),
-        pytest.param(-1, 2048, 0, 4096, id='read failed'),
-        pytest.param(0, 2048, 1, 4096, id='process exited'),
+        pytest.param(0, 2048, 0, 2048, id='footprint-available'),
+        pytest.param(0, 0, 0, 4096, id='empty-footprint'),
+        pytest.param(-1, 2048, 0, 4096, id='read-failed'),
+        pytest.param(0, 2048, 1, 4096, id='process-exited'),
     ],
 )
 def test_macos_memory_uses_the_footprint_when_available(
@@ -282,14 +326,20 @@ def test_macos_memory_uses_the_footprint_when_available(
     assert process.memory_info.called == (expected_size == 4096)
 
 
-def test_macos_memory_falls_back_to_rss_if_libproc_cannot_load(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_macos_memory_falls_back_to_rss_if_libproc_cannot_load(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """RSS remains available when the macOS process accounting library cannot be loaded."""
     process = Mock(spec=psutil.Process)
     process.pid = 1234
     process.memory_info.return_value.rss = 4096
     monkeypatch.setattr(_macos_memory, '_load_libproc', Mock(side_effect=OSError))
 
-    assert _macos_memory.get_used_memory(process) == 4096
+    with caplog.at_level(logging.WARNING, logger=_macos_memory.logger.name):
+        for _ in range(2):
+            assert _macos_memory.get_used_memory(process) == 4096
+
+    assert sum('falling back to RSS' in message for message in caplog.messages) == 1
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='macOS process accounting API')
@@ -537,6 +587,24 @@ def test_log_resource_limits_lets_a_failing_sensor_surface(monkeypatch: pytest.M
 EXTRA_MEMORY_SIZE = 1024 * 1024 * 100  # 100 MB
 
 
+@pytest.mark.run_alone
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS process accounting API')
+def test_macos_footprint_includes_shared_memory_in_the_creator() -> None:
+    """Check the native footprint directly so an RSS fallback cannot hide an uncounted allocation."""
+    pid = psutil.Process().pid
+    before = _macos_memory._get_memory_footprint(pid)
+    assert before > 0
+    memory = SharedMemory(size=EXTRA_MEMORY_SIZE, create=True)
+    try:
+        assert memory.buf is not None
+        fill_buffer(memory.buf, EXTRA_MEMORY_SIZE)
+        after = _macos_memory._get_memory_footprint(pid)
+        assert after - before == pytest.approx(EXTRA_MEMORY_SIZE, rel=0.3)
+    finally:
+        memory.close()
+        memory.unlink()
+
+
 # The children of the estimation test below live at module level, so that every start method can pickle them.
 def no_extra_memory_child(ready: synchronize.Barrier, measured: synchronize.Barrier) -> None:
     ready.wait()
@@ -567,7 +635,6 @@ def shared_extra_memory_child(ready: synchronize.Barrier, measured: synchronize.
 # The estimation is asserted on absolute memory readings, which hold only as long as nothing else on the machine makes
 # the kernel reclaim the pages allocated below. Running alongside the other test workers is enough to break that.
 @pytest.mark.run_alone
-@pytest.mark.skipif(sys.platform != 'linux', reason='Improved estimation available only on Linux')
 # The start methods differ in how much memory the children share with the rest of the process tree, which is what the
 # estimation has to account for. The default is `fork` up to Python 3.13 and `forkserver` from 3.14 on.
 @pytest.mark.parametrize(
@@ -590,6 +657,9 @@ def test_memory_estimation_does_not_overestimate_due_to_shared_memory(start_meth
     the same as the unshared memory.
     """
 
+    if sys.platform not in {'linux', 'darwin'}:
+        pytest.skip('Requires Linux or macOS process accounting')
+
     # The measuring process is a closure, which only `fork` can start. The children are started by `start_method`.
     fork_ctx = get_context('fork')
     estimated_memory_expectation = fork_ctx.Value('b', False)  # noqa: FBT003  # Common usage pattern for multiprocessing.Value
@@ -599,6 +669,7 @@ def test_memory_estimation_does_not_overestimate_due_to_shared_memory(start_meth
         children_count = 4
         # Memory calculation is not exact, so allow for some tolerance.
         test_tolerance = 0.3
+        expected_mb = pytest.approx(ByteSize(EXTRA_MEMORY_SIZE).to_mb(), rel=test_tolerance)
         measurement_rounds = 3
 
         def get_additional_memory_estimation_while_running_processes(
@@ -668,15 +739,13 @@ def test_memory_estimation_does_not_overestimate_due_to_shared_memory(start_meth
                 - additional_memory_simple_child
             )
 
-            memory_estimation_difference_ratio = (
-                abs(
-                    (additional_memory_shared_extra_memory_child * children_count)
-                    - additional_memory_extra_memory_child
-                )
-                / additional_memory_extra_memory_child
-            )
-
-            if memory_estimation_difference_ratio < test_tolerance:
+            # Both estimates could agree even if the OS charged the allocation to no process at all.
+            shared_total = additional_memory_shared_extra_memory_child * children_count
+            if (
+                additional_memory_extra_memory_child == expected_mb
+                and shared_total == expected_mb
+                and shared_total == pytest.approx(additional_memory_extra_memory_child, rel=test_tolerance)
+            ):
                 estimated_memory_expectation.value = True
                 break
 
@@ -684,7 +753,7 @@ def test_memory_estimation_does_not_overestimate_due_to_shared_memory(start_meth
                 f'{additional_memory_shared_extra_memory_child=}\n'
                 f'{children_count=}\n'
                 f'{additional_memory_extra_memory_child=}\n'
-                f'{memory_estimation_difference_ratio=}'
+                f'{shared_total=}'
             )
 
     process = fork_ctx.Process(target=parent_process)
