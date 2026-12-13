@@ -9,12 +9,17 @@ permissions:
 
 jobs:
   memory:
-    name: macOS Intel memory tests (Python 3.13)
-    runs-on: macos-15-intel
+    name: Memory tests on ${{ matrix.runner }} (Python 3.13)
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - name: Check out the tested commit
         run: |
+          uname -m
           git init .
           git fetch --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
@@ -148,3 +153,17 @@ jobs:
                   mem.unlink()
           PY
           .venv/bin/python "$RUNNER_TEMP/verify_posix.py"
+
+      - name: Verify a fork during a memory sample does not inherit a locked sampler
+        run: |
+          .venv/bin/python - <<'PY'
+          import os
+          from crawlee._utils import _macos_memory
+
+          with _macos_memory._region_lock:
+              pid = os.fork()
+              if not pid:
+                  os._exit(1 if _macos_memory._region_lock.locked() else 0)
+              _, status = os.waitpid(pid, 0)
+              assert status == 0
+          PY

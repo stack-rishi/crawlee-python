@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ctypes
 import mmap
+import os
+import sys
 from functools import cache
 from logging import WARNING, getLogger
 from threading import Lock
@@ -25,6 +27,16 @@ _PROC_PIDFDPSHMINFO = 5
 _SM_TRUESHARED = 5
 _REGION_FOOTPRINT = b'vm.self_region_footprint'
 _region_lock = Lock()
+
+
+def _reset_region_lock() -> None:
+    """Keep a forked child from waiting for a sampling thread that only exists in the parent."""
+    global _region_lock  # noqa: PLW0603
+    _region_lock = Lock()
+
+
+if sys.platform == 'darwin':
+    os.register_at_fork(after_in_child=_reset_region_lock)
 
 
 class _FdInfo(ctypes.Structure):
@@ -112,6 +124,9 @@ def _shared_memory_addresses(pid: int) -> set[int]:
         return set()
     entries = (_FdInfo * (capacity // ctypes.sizeof(_FdInfo)))()
     length = libproc.proc_pidinfo(pid, _PROC_PIDLISTFDS, 0, entries, ctypes.sizeof(entries))
+    if not 0 < length <= ctypes.sizeof(entries):
+        return set()
+
     addresses = set()
     info = _PshmFdInfo()
     for i in range(length // ctypes.sizeof(_FdInfo)):
